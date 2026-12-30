@@ -1,0 +1,114 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>SafeSnap Vault</title>
+<meta name="claude:search" content="A mobile camera app for photo, video and audio that backs up recordings in five-second pieces. Includes a PIN-protected vault view. Dark, camera-style layout.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="manifest" href="manifest.json">
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#000;color:#fff;font:15px system-ui,sans-serif}
+body{padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,input{font:inherit;color:#fff;background:#222;border:0;border-radius:24px;min:0;min-height:44px;min-width:44px;padding:0 14px}
+button:disabled{opacity:.35}[hidden]{display:none!important}
+#cam{height:100%;display:flex;flex-direction:column}.bar{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:8px 12px}
+#view{flex:1;min-height:0;position:relative}#v{width:100%;height:100%;object-fit:cover}
+#msg{position:absolute;inset:auto 12px 8px;text-align:center;text-shadow:0 1px 3px #000}
+#modes{justify-content:center}#modes button{background:none}#modes .on{color:#ffd60a}
+#go{width:72px;height:72px;border-radius:50%;border:4px solid #fff;background:#fff}#go.vid{background:#ff453a}#go.rec{border-radius:20px;background:#ff453a}
+#sync{font-size:12px;color:#aaa}#last{width:52px;height:52px;border-radius:10px;object-fit:cover;padding:0;overflow:hidden}#last img{width:100%;height:100%;object-fit:cover}
+#dim{position:fixed;inset:0;background:#000;z-index:9}
+.page{height:100%;overflow:auto;padding:12px}.item{border-top:1px solid #333;padding:12px 0}.item img,.item video{width:100%;max-height:60vh;object-fit:contain}audio{width:100%}.tag{color:#ffd60a}
+</style></head><body>
+<div id="cam"><div class="bar"><span id="sync">Synced</span><span id="time"></span><button id="dimb">Dim screen</button></div>
+<div id="view"><video id="v" autoplay muted playsinline></video><div id="msg"></div></div>
+<div id="modes" class="bar"><button data-m="photo">Photo</button><button data-m="video">Video</button><button data-m="audio">Audio</button></div>
+<div class="bar"><button id="last" aria-label="Gallery"></button><button id="pause" disabled>Pause</button><button id="go" aria-label="Shutter"></button><button id="snap" disabled>Snap</button><button id="flip">Flip</button></div>
+<div class="bar"><button id="tov">Vault</button></div></div>
+<div id="page" class="page" hidden></div><div id="dim" hidden></div>
+<script>
+const $=id=>document.getElementById(id),uid=()=>crypto.randomUUID();
+let db,remote=false,offline=false,mode='video',facing='environment',stream,rec,cur,view='cam',authed=false,delay=1000,timer,busy=false,lock,sig;
+const open=()=>new Promise((ok,no)=>{const r=indexedDB.open('safesnap',1);r.onupgradeneeded=()=>{r.result.createObjectStore('q',{autoIncrement:true});['s','c','l'].forEach(n=>r.result.createObjectStore(n,{keyPath:'id'}))};r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const tx=(s,m,f)=>new Promise((ok,no)=>{const t=db.transaction(s,m),r=f(t.objectStore(s));t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>no(t.error)});
+const all=s=>tx(s,'readonly',o=>o.getAll()),put=(s,v)=>tx(s,'readwrite',o=>o.put(v));
+
+// Upload queue: 0 thumbnail, 1 audio, 2 full photo, 3 video, 4 finish
+async function add(j){try{await put('q',j)}catch(e){$('msg').textContent='Storage full: not saved'}pump()}
+async function send(j){
+ if(offline||!navigator.onLine)throw 0;
+ if(remote){const f=new FormData();for(const k in j)if(k!=='blob'&&k!=='p')f.append(k,j[k]);if(j.blob)f.append('file',j.blob);
+  const u=j.kind==='photo'?'/api/photos':`/api/sessions/${j.sid}/${j.kind}`;
+  const r=await fetch(u,{method:'POST',body:f});if(!r.ok)throw 0;return}
+ const s=await tx('s','readonly',o=>o.get(j.sid))||{id:j.sid,type:j.type,event:j.event,at:Date.now(),status:'recording'};
+ if(j.kind==='finish'){s.status='ready';s.total=j.total}
+ else{await put('c',{id:j.sid+'_'+String(j.seq).padStart(5,'0'),sid:j.sid,seq:j.seq,blob:j.blob});s.last=Date.now();if(j.kind==='photo')s.status='ready'}
+ await put('s',s)}
+async function pump(){
+ if(busy)return;busy=true;clearTimeout(timer);
+ try{for(;;){const [keys,jobs]=await Promise.all([tx('q','readonly',o=>o.getAllKeys()),all('q')]);
+  $('sync').textContent=jobs.length?`Syncing ${jobs.length}`:'Synced';if(!jobs.length)break;
+  let i=0;jobs.forEach((j,n)=>{if(j.p<jobs[i].p)i=n});
+  await send(jobs[i]);await tx('q','readwrite',o=>o.delete(keys[i]));delay=1000}}
+ catch(e){$('sync').textContent='Waiting';timer=setTimeout(pump,delay);delay=Math.min(delay*2,30000)}
+ busy=false}
+addEventListener('online',()=>{delay=1000;pump()});
+function signal(k){if(!offline)if(remote)fetch(`/api/sessions/${cur.id}/${k}`,{method:'POST'}).catch(()=>{});else tx('s','readonly',o=>o.get(cur.id)).then(s=>s&&put('s',{...s,status:k==='pause'?'paused':'recording',last:Date.now()}))}
+
+async function camera(){
+ stream?.getTracks().forEach(t=>t.stop());const video={facingMode:facing};
+ try{stream=await navigator.mediaDevices.getUserMedia({video,audio:true})}
+ catch(e){try{stream=await navigator.mediaDevices.getUserMedia({video});$('msg').textContent='No microphone: video is silent'}catch(x){$('msg').textContent='Allow camera access, then reload.';return}}
+ $('v').srcObject=stream}
+function ui(){
+ document.querySelectorAll('[data-m]').forEach(b=>{b.className=b.dataset.m===mode?'on':'';b.disabled=!!rec});
+ $('go').className=rec?'rec':mode==='photo'?'':'vid';$('flip').disabled=!!rec;$('pause').disabled=!rec;
+ $('pause').textContent=rec?.state==='paused'?'Resume':'Pause';$('snap').disabled=!rec||cur.type!=='video';if(!rec)$('time').textContent=''}
+function start(){
+ if(!stream)return;const src=mode==='audio'?new MediaStream(stream.getAudioTracks()):stream;
+ if(!src.getTracks().length){$('msg').textContent='Microphone needed for audio';return}
+ const types=mode==='audio'?['audio/webm','audio/mp4']:['video/webm;codecs=vp8,opus','video/webm','video/mp4'];
+ const s=cur={id:uid(),type:mode,seq:0,parts:[],secs:0},r=rec=new MediaRecorder(src,{mimeType:types.find(t=>MediaRecorder.isTypeSupported(t))});
+ r.ondataavailable=e=>{if(!e.data.size||s.dead)return;s.parts.push(e.data);add({kind:'chunk',sid:s.id,event:s.id,type:s.type,seq:++s.seq,blob:e.data,p:s.type==='audio'?1:3})};
+ r.onstop=()=>{if(s.dead)return;add({kind:'finish',sid:s.id,event:s.id,type:s.type,total:s.seq,p:4});local(s.id,s.type,new Blob(s.parts,{type:r.mimeType}))};
+ r.start(5000);wake();ui()}
+function stop(){rec.stop();rec=null;lock?.release();ui()}
+async function wake(){try{lock=await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(rec?.state==='recording'){if(document.hidden)rec.requestData();else wake()}});
+setInterval(()=>{if(rec?.state==='recording'){cur.secs++;$('time').textContent='● '+new Date(cur.secs*1000).toISOString().slice(14,19)}},1000);
+async function local(id,type,blob){await put('l',{id,type,blob,at:Date.now()});if(type==='photo'){const i=new Image;i.src=URL.createObjectURL(blob);$('last').replaceChildren(i)}}
+async function photo(){
+ const v=$('v');if(!v.videoWidth)return;const c=document.createElement('canvas');
+ const jpg=(w,q)=>{c.width=Math.min(w,v.videoWidth);c.height=c.width*v.videoHeight/v.videoWidth;c.getContext('2d').drawImage(v,0,0,c.width,c.height);return new Promise(ok=>c.toBlob(ok,'image/jpeg',q))};
+ const full=jpg(v.videoWidth,.95),small=jpg(1280,.7),sid=uid(),j={kind:'photo',sid,type:'photo',event:rec?cur.id:sid};
+ const s=await small;await add({...j,seq:1,blob:s,p:0});const f=await full;await add({...j,seq:2,blob:f,p:2});local(sid,'photo',f)}
+
+const el=(t,text,cls)=>Object.assign(document.createElement(t),{textContent:text||'',className:cls||''});
+function media(type,url){const m=el(type==='photo'?'img':type);m.src=url;m.controls=true;m.playsInline=true;return m}
+function nav(v){view=v;sig=null;$('cam').hidden=v!=='cam';$('page').hidden=v==='cam';$('page').replaceChildren();draw()}
+async function draw(){
+ if(view==='cam')return;const P=$('page'),back=el('button','Back to camera');back.onclick=()=>nav('cam');
+ if(view==='gallery'){const L=(await all('l')).sort((a,b)=>b.at-a.at);P.replaceChildren(back,el('p',L.length?'On this phone':'Nothing captured yet.'),...L.map(x=>{const d=el('div','','item');d.append(media(x.type,URL.createObjectURL(x.blob)));return d}));return}
+ if(!authed){if(sig)return;sig=1;const i=el('input');i.type='password';i.inputMode='numeric';i.placeholder=remote?'Vault PIN':'Demo PIN: 1234';const b=el('button','Unlock');
+  b.onclick=async()=>{authed=remote?(await fetch('/api/vault',{headers:{'x-pin':i.value}})).ok&&i.value:i.value==='1234';if(authed){sig=null;draw()}else i.value=''};
+  P.replaceChildren(back,el('p','Cloud vault'),i,b);return}
+ let items;
+ if(remote){const r=await fetch('/api/vault',{headers:{'x-pin':authed}});items=await r.json()}
+ else{const c=await all('c');items=(await all('s')).map(s=>({...s,chunks:c.filter(x=>x.sid===s.id).sort((a,b)=>a.seq-b.seq),status:s.status==='recording'&&Date.now()-s.last>30000?'ready':s.status}))}
+ const next=offline+JSON.stringify(items.map(s=>[s.id,s.status,s.chunks.length]))+!!rec;if(next===sig)return;sig=next;
+ const net=el('button',offline?'Restore network':'Simulate network drop');net.onclick=()=>{offline=!offline;if(!offline){delay=1000;pump()}draw()};
+ const grab=el('button','Simulate phone grab');grab.disabled=!rec;grab.onclick=()=>{cur.dead=true;rec.stop();rec=null;ui();draw()};
+ P.replaceChildren(back,el('p',remote?'Cloud vault':'Demo vault (stored in this browser only)'),net,grab,...items.sort((a,b)=>b.at-a.at).map(s=>{
+  const d=el('div','','item'),photoItem=s.type==='photo',n=s.chunks.length,total=s.total||Math.max(0,...s.chunks.map(c=>c.seq));
+  d.append(el('b',`${s.type} `),el('span',s.status[0].toUpperCase()+s.status.slice(1),'tag'),el('div',`${new Date(s.at).toLocaleString()}, ${photoItem?n+'/2 files':n+'/'+total+' chunks'} synced. Event ${s.event.slice(0,8)}`));
+  const url=remote?s.url&&s.url+'?pin='+encodeURIComponent(authed):n&&URL.createObjectURL(photoItem?s.chunks[n-1].blob:new Blob(s.chunks.filter((c,i)=>c.seq===i+1).map(c=>c.blob),{type:s.chunks[0].blob.type}));
+  if(url&&(photoItem||s.status==='ready'))d.append(media(s.type,url));return d}))}
+
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{mode=b.dataset.m;ui()});
+$('go').onclick=()=>rec?stop():mode==='photo'?photo():start();
+$('snap').onclick=photo;
+$('pause').onclick=()=>{if(rec.state==='paused'){rec.resume();signal('resume')}else{rec.requestData();rec.pause();signal('pause')}ui()};
+$('flip').onclick=()=>{facing=facing==='user'?'environment':'user';camera()};
+$('dimb').onclick=()=>$('dim').hidden=false;$('dim').onclick=()=>$('dim').hidden=true;
+$('tov').onclick=()=>nav('vault');$('last').onclick=()=>nav('gallery');
+(async()=>{
+ db=await open();try{remote=(await (await fetch('/api/health')).json()).safesnap}catch(e){}
+ if(remote)navigator.serviceWorker?.register('/sw.js');
+ if(location.pathname==='/vault'||location.hash==='#vault')nav('vault');
+ ui();camera();pump();setInterval(draw,2000)})();
+</script></body></html>
