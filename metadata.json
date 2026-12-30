@@ -1,0 +1,8 @@
+{
+  "name": "SafeSnap Vault",
+  "description": "A mobile camera app for photo, video and audio that backs up recordings in five-second pieces. Includes a PIN-protected vault view. Dark, camera-style layout.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
